@@ -5,208 +5,288 @@ import Err
 import qualified J
 import qualified Typed
 import Text.Printf (printf)
+import Data.Map as M
+import Data.List as L
 
-type EvalResult = Either Err Term
+type EvalResult = Either Err Thunk
+
+type Env = Map Identity Thunk
+
+data Thunk = Evaluated Value
+           | NotEvaluated Term Env
 
 eval :: Term -> ValueResult
-eval e = case eval' e of
-              Right e' -> eval e'
-              Left _   -> toValue e
+eval e = eval' e M.empty
 
-eval' :: Term -> EvalResult
-eval' (Lambda [] e)
-    = return e
-eval' (Lambda [x] e1 :@ e2)
-    = return $ subst x e2 e1
-eval' (Lambda (x:xs) e1 :@ e2)
-    = return
-      $ Lambda xs
-      $ subst x e2 e1
-eval' (TypedLambda xs _ e1 :@ e2)
-    = eval' $ Lambda xs e1 :@ e2
-eval' (If (Const (CBool True)) e2 _)
-    = return e2
-eval' (If (Const (CBool False)) _ e3)
-    = return e3
-eval' (If e1 e2 e3)
-    = do e1' <- eval' e1
-         return $ If e1' e2 e3
-eval' (Let x xs e1 e2)
-    = return $ subst x (lambda xs e1) e2
-eval' (TypedLet x xs _ e1 e2)
-    = eval' $ Let x xs e1 e2
-eval' (LetRec x xs e1 e2)
-    = return $ subst x (Fix $ lambda (x:xs) e1) e2
-eval' (TypedLetRec x xs _ e1 e2)
-    = eval' $ LetRec x xs e1 e2
-eval' (Fix e)
-    = return $ e :@ Fix e
-eval' (Prim (:&&) :@ (Const (CBool False)) :@ _)
-    = return $ Const $ CBool False
-eval' (Prim (:&&) :@ (Const (CBool True)) :@ e)
-    = return e
-eval' (Prim (:&&) :@ e1 :@ e2)
-    = do e1' <- eval' e1
-         return $ Prim (:&&) :@ e1' :@ e2
-eval' (Prim (:||) :@ (Const (CBool True)) :@ _)
-    = return $ Const $ CBool True
-eval' (Prim (:||) :@ (Const (CBool False)) :@ e)
-    = return e
-eval' (Prim (:||) :@ e1 :@ e2)
-    = do e1' <- eval' e1
-         return $ Prim (:||) :@ e1' :@ e2
-eval' (Prim (:::) :@ e :@ Const (CList l))
-    = return $ Const $ CList $ e:l
-eval' (Prim (:::) :@ e1 :@ e2)
-    = do e2' <- eval' e2
-         return $ (Prim (:::) :@ e1 :@ e2')
-eval' (Prim p :@ Const c1 :@ Const c2)
-    = evalPrim' p c1 c2
-eval' (Prim p :@ (Const c) :@ e2)
-    = do e2' <- eval' e2
-         return $ Prim p :@ Const c :@ e2'
-eval' (Prim p :@ e1 :@ e2)
-    = do e1' <- eval' e1
-         return $ Prim p :@ e1' :@ e2
-eval' (Var "head" :@ Const (CList (x:_)))
-    = return x
-eval' (Var "head" :@ Const (CList []))
-    = Left $ Evaluating "the list is empty"
-eval' (Var "head" :@ e)
-    = do e' <- eval' e
-         return $ Var "head" :@ e'
-eval' (Var "tail" :@ Const (CList (_:xs)))
-    = return $ Const $ CList xs
-eval' (Var "tail" :@ Const (CList _))
-    = Left $ Evaluating "the list has no tail"
-eval' (Var "tail" :@ e)
-    = do e' <- eval' e
-         return $ Var "tail" :@ e'
-eval' (e1 :@ e2)
-    = do e1' <- eval' e1
-         return $ e1' :@ e2
-eval' _ = Left $ Evaluating "couldn't reduce the term further"
+eval' :: Term -> Env -> ValueResult
+eval' (Var "head" :@ e) env
+    = case force e env of
+           Right (VList [])  -> Left $ Evaluating $ "can't get the head of an empty list"
+           Right (VList (v:_)) -> return v
+           _ -> Left $ Evaluating $ "invalid argument for head"
+eval' (Var "tail" :@ e) env
+    = case force e env of
+           Right (VList [])  -> Left $ Evaluating $ "can't get the tail of an empty list"
+           Right (VList (_:tl)) -> return (VList tl)
+           _ -> Left $ Evaluating $ "invalid argument for tail"
+eval' (Var x) env
+    = case M.lookup x env of
+           Just (Evaluated v)         -> return v
+           Just (NotEvaluated e env') -> eval' e env'
+           Nothing -> Left
+                      $ Evaluating "reference to unknown variable"
+eval' (Lambda [] e) env
+    = eval' e env
+eval' e@(Lambda _ _) env
+    = force e env
+eval' (Lambda [] e1 :@ e2) env
+    = eval' (e1 :@ e2) env
+eval' (Lambda [x] e1 :@ e2) env
+    = eval' e1 (M.insert x (NotEvaluated e2 env) env)
+eval' (Lambda (x:xs) e1 :@ e2) env
+    = eval' (Lambda xs e1)
+               (M.insert x (NotEvaluated e2 env) env)
+eval' (TypedLambda xs _ e1 :@ e2) env
+    = eval' (Lambda xs e1 :@ e2) env
+eval' (If e1 e2 e3) env
+    = case force e1 env of
+           Right (VBool True)  -> eval' e2 env
+           Right (VBool False) -> eval' e3 env
+           _ -> Left $ Evaluating "non-boolean condition in if statement"
+eval' (Let x xs e1 e2) env
+    = eval' e2 (M.insert x (NotEvaluated (lambda xs e1) env) env)
+eval' (TypedLet x xs _ e1 e2) env
+    = eval' (Let x xs e1 e2) env
+eval' (LetRec x xs e1 e2) env
+    = eval' e2 (M.insert x (NotEvaluated (Fix $ lambda (x:xs) e1) env) env)
+eval' (TypedLetRec x xs _ e1 e2) env
+    = eval' (LetRec x xs e1 e2) env
+eval' (Fix e) env
+    = eval' (e :@ Fix e) env
+eval' (Prim (Custom p)) env
+    = eval' (Var p) env
+eval' (Prim (:&&) :@ e1 :@ e2) env
+    = case force e1 env of
+           Right (VBool False) -> return $ VBool False
+           Right (VBool True) -> eval' e2 env
+           _ -> Left $ Evaluating "non-boolean condition in && operation"
+eval' (Prim (:||) :@ e1 :@ e2) env
+    = case force e1 env of
+           Right (VBool True) -> return $ VBool True
+           Right (VBool False) -> eval' e2 env
+           _ -> Left $ Evaluating "non-boolean condition in || operation"
+eval' (Prim (:::) :@ e :@ Const (CList l)) env
+    = eval' (Const $ CList $ e:l) env
+eval' (Prim (:::) :@ e1 :@ e2) env --todo lazy
+    = case (force e1 env, force e2 env) of
+           (Right v, Right (VList l)) -> return $ VList $ v:l
+           _ -> Left $ Evaluating "invalid arguments for : operation"
+eval' (Prim (Custom p) :@ e1 :@ e2) env
+    = eval' (Var p :@ e1 :@ e2) env
+eval' (Prim p :@ Const c1 :@ Const c2) env
+    = evalPrim' p c1 c2 env
+eval' (Prim p :@ e1 :@ e2) env
+    = forcePrim p e1 e2 env
+eval' (e1 :@ e2) env
+    = do v <- force e1 env
+         case v of
+              VClosure [x] e env' -> eval' e (M.insert x (NotEvaluated e2 env) env')
+              VClosure (x:xs) e env' -> return $ VClosure xs e
+                                    (M.insert x (NotEvaluated e2 env) env')
+              _   -> Left $ Evaluating "applying a non-function"
+eval' e env = force e env
 
-evalPrim' :: Operation -> Constant -> Constant -> EvalResult
-evalPrim' (:+) (CInt i1) (CInt i2)
-    = return $ Const $ CInt $ i1 + i2
-evalPrim' (:+) (CFloat f1) (CFloat f2)
-    = return $ Const $ CFloat $ f1 + f2
-evalPrim' (:-) (CInt i1) (CInt i2)
-    = return $ Const $ CInt $ i1 - i2
-evalPrim' (:-) (CFloat f1) (CFloat f2)
-    = return $ Const $ CFloat $ f1 - f2
-evalPrim' (:*) (CInt i1) (CInt i2)
-    = return $ Const $ CInt $ i1 - i2
-evalPrim' (:*) (CFloat f1) (CFloat f2)
-    = return $ Const $ CFloat $ f1 - f2
-evalPrim' (:/) (CInt _) (CInt 0)
+evalPrim' :: Operation -> Constant -> Constant -> Env -> ValueResult
+evalPrim' (:+) (CInt i1) (CInt i2) _
+    = return $ VInt $ i1 + i2
+evalPrim' (:+) (CFloat f1) (CFloat f2) _
+    = return $ VFloat $ f1 + f2
+evalPrim' (:-) (CInt i1) (CInt i2) _
+    = return $ VInt $ i1 - i2
+evalPrim' (:-) (CFloat f1) (CFloat f2) _
+    = return $ VFloat $ f1 - f2
+evalPrim' (:*) (CInt i1) (CInt i2) _
+    = return $ VInt $ i1 * i2
+evalPrim' (:*) (CFloat f1) (CFloat f2) _
+    = return $ VFloat $ f1 * f2
+evalPrim' (:/) (CInt _) (CInt 0) _
     = Left $ Evaluating "division by zero"
-evalPrim' (:/) (CFloat _) (CFloat 0.0)
+evalPrim' (:/) (CFloat _) (CFloat 0.0) _
     = Left $ Evaluating "division by zero"
-evalPrim' (:/) (CInt i1) (CInt i2)
-    = return $ Const $ CInt $ i1 `div` i2
-evalPrim' (:/) (CFloat f1) (CFloat f2)
-    = return $ Const $ CFloat $ f1 / f2
-evalPrim' (:>) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 > i2
-evalPrim' (:>) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 > f2
-evalPrim' (:<) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 < i2
-evalPrim' (:<) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 < f2
-evalPrim' (:>=) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 >= i2
-evalPrim' (:>=) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 >= f2
-evalPrim' (:<=) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 <= i2
-evalPrim' (:<=) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 <= f2
-evalPrim' (:==) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 == i2
-evalPrim' (:==) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 == f2
-evalPrim' (:==) (CBool b1) (CBool b2)
-    = return $ Const $ CBool $ b1 == b2
-evalPrim' (:==) (CList (x:xs)) (CList (y:ys))
-    = case (eval' x, eval' y) of
-           (Right (Const cx)
-            , Right (Const cy)) ->
-                do xy  <- evalPrim' (:==) cx cy
-                   xys <- evalPrim' (:==) (CList xs) (CList ys)
-                   return $ Prim (:&&) :@ xy :@ xys
-           _ -> Left $ Evaluating "can't compare non-constant values"
-evalPrim' (:==) (CList []) (CList [])
-    = return $ Const $ CBool $ True
-evalPrim' (:==) (CList []) (CList _)
-    = return $ Const $ CBool $ False
-evalPrim' (:==) (CList _) (CList [])
-    = return $ Const $ CBool $ False
-evalPrim' (:!=) (CInt i1) (CInt i2)
-    = return $ Const $ CBool $ i1 /= i2
-evalPrim' (:!=) (CFloat f1) (CFloat f2)
-    = return $ Const $ CBool $ f1 /= f2
-evalPrim' (:!=) (CBool b1) (CBool b2)
-    = return $ Const $ CBool $ b1 /= b2
-evalPrim' (:!=) (CList (x:xs)) (CList (y:ys))
-    = case (eval' x, eval' y) of
-           (Right (Const cx)
-            , Right (Const cy)) ->
-                do xy  <- evalPrim' (:!=) cx cy
-                   xys <- evalPrim' (:!=) (CList xs) (CList ys)
-                   return $ Prim (:&&) :@ xy :@ xys
-           _ -> Left $ Evaluating "can't compare non-constant values"
-evalPrim' (:!=) (CList []) (CList [])
-    = return $ Const $ CBool $ False
-evalPrim' (:!=) (CList []) (CList _)
-    = return $ Const $ CBool $ True
-evalPrim' (:!=) (CList _) (CList [])
-    = return $ Const $ CBool $ True
-evalPrim' p _ _ = Left $ Evaluating $ "invalid" ++ showOp p ++ " usage"
+evalPrim' (:/) (CInt i1) (CInt i2) _
+    = return $ VInt $ i1 `div` i2
+evalPrim' (:/) (CFloat f1) (CFloat f2) _
+    = return $ VFloat $ f1 / f2
+evalPrim' (:>) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 > i2
+evalPrim' (:>) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 > f2
+evalPrim' (:<) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 < i2
+evalPrim' (:<) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 < f2
+evalPrim' (:>=) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 >= i2
+evalPrim' (:>=) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 >= f2
+evalPrim' (:<=) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 <= i2
+evalPrim' (:<=) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 <= f2
+evalPrim' (:==) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 == i2
+evalPrim' (:==) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 == f2
+evalPrim' (:==) (CBool b1) (CBool b2) _
+    = return $ VBool $ b1 == b2
+evalPrim' (:==) (CList (x:xs)) (CList (y:ys)) env
+    = eval' (Prim (:&&) :@ (Prim (:==) :@ x :@ y)
+                                        :@ (Prim (:==) :@ (Const $ CList xs)
+                                                :@ (Const $ CList ys))) env
+evalPrim' (:==) (CList []) (CList []) _
+    = return $ VBool $ True
+evalPrim' (:==) (CList []) (CList _) _
+    = return $ VBool $ False
+evalPrim' (:==) (CList _) (CList []) _
+    = return $ VBool $ False
+evalPrim' (:!=) (CInt i1) (CInt i2) _
+    = return $ VBool $ i1 /= i2
+evalPrim' (:!=) (CFloat f1) (CFloat f2) _
+    = return $ VBool $ f1 /= f2
+evalPrim' (:!=) (CBool b1) (CBool b2) _
+    = return $ VBool $ b1 /= b2
+evalPrim' (:!=) (CList (x:xs)) (CList (y:ys)) env
+    = eval' (Prim (:||) :@ (Prim (:!=) :@ x :@ y)
+                                        :@ (Prim (:!=) :@ (Const $ CList xs)
+                                                :@ (Const $ CList ys))) env
+evalPrim' (:!=) (CList []) (CList []) _
+    = return $ VBool $ False
+evalPrim' (:!=) (CList []) (CList _) _
+    = return $ VBool $ True
+evalPrim' (:!=) (CList _) (CList []) _
+    = return $ VBool $ True
+evalPrim' p _ _ _ = Left $ Evaluating $ "invalid" ++ showOp p ++ " usage"
 
-subst :: Identity -> Term -> Term -> Term
-subst x es (Var v)
-    | v == x    = es
-    | otherwise = Var v
-subst x es (Lambda xs e)
-    | x `elem` xs = Lambda xs e
-    | otherwise   = Lambda xs $ subst x es e
-subst x es (TypedLambda xs _ e)
-    = subst x es (Lambda xs e)
-subst x es (e1 :@ e2)
-    = subst x es e1 :@ subst x es e2
-subst x es (If e1 e2 e3)
-    = If (subst x es e1)
-         (subst x es e2)
-         (subst x es e3)
-subst x es (Let v xs e1 e2)
-    | x == v
-        = Let v xs e1 e2
-    | x `elem` xs
-        = Let v xs e1 (subst x es e2)
-    | otherwise
-        = Let v xs (subst x es e1)
-                   (subst x es e2)
-subst x es (TypedLet v xs _ e1 e2)
-    = subst x es (Let v xs e1 e2)
-subst x es (LetRec v xs e1 e2)
-    | x == v
-        = LetRec v xs e1 e2
-    | x `elem` xs
-        = LetRec v xs e1 (subst x es e2)
-    | otherwise
-        = LetRec v xs (subst x es e1)
-               (subst x es e2)
-subst x es (TypedLetRec v xs _ e1 e2)
-    = subst x es (LetRec v xs e1 e2)
-subst x es (Fix e)
-    = Fix $ subst x es e
-subst x es (Prim o)
-    | x == showOp o = es
-    | otherwise     = Prim o
-subst _ _ e = e
+force :: Term -> Env -> ValueResult
+force (Var x) env
+    = case M.lookup x env of
+         Just (Evaluated v)         -> return v
+         Just (NotEvaluated e env') -> force e env'
+         Nothing                    -> Left $ Evaluating "reference to unknown variable"
+force e@(Const _) env
+    = toValue e env
+force (Lambda [] e1 :@ e2) env
+    = force (e1 :@ e2) env
+force (Lambda [x] e1 :@ e2) env
+    = force e1 (M.insert x (NotEvaluated e2 env) env)
+force (Lambda (x:xs) e1 :@ e2) env
+    = force (lambda xs e1) (M.insert x (NotEvaluated e2 env) env)
+force (TypedLambda xs _ e1 :@ e2) env
+    = force (Lambda xs e1 :@ e2) env
+force e@(Lambda _ _) env
+    = toValue e env
+force (TypedLambda xs _ e) env
+    = force (lambda xs e) env
+force (If e1 e2 e3) env
+    = do e1' <- force e1 env
+         case e1' of
+              VBool True  -> force e2 env
+              VBool False -> force e3 env
+              _           -> Left $ Evaluating "if statement only accepts boolean conditions"
+force (Let x xs e1 e2) env
+    = force e2 (M.insert x (NotEvaluated (lambda xs e1) env) env)
+force (TypedLet x xs _ e1 e2) env
+    = force (Let x xs e1 e2) env
+force (LetRec x xs e1 e2) env
+    = force e2 (M.insert x (NotEvaluated (Fix $ lambda (x:xs) e1) env) env)
+force (TypedLetRec x xs _ e1 e2) env
+    = force (LetRec x xs e1 e2) env
+force (Fix f) env
+    = force (f :@ Fix f) env
+force (Prim p :@ e1 :@ e2) env
+    = forcePrim p e1 e2 env
+force (Prim (Custom p)) env
+    = force (Var p) env
+force e@(_ :@ _) env
+    = eval' e env
+force _ _ = Left $ Evaluating "couldn't reduce the term into a value"
+
+forcePrim :: Operation -> Term -> Term -> Env -> ValueResult
+forcePrim (:+) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VInt $ i1 + i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VFloat $ f1 + f2
+           _ -> Left $ Evaluating "invalid arguments for +"
+forcePrim (:-) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VInt $ i1 - i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VFloat $ f1 - f2
+           _ -> Left $ Evaluating "invalid arguments for -"
+forcePrim (:*) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VInt $ i1 * i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VFloat $ f1 * f2
+           _ -> Left $ Evaluating "invalid arguments for *"
+forcePrim (:/) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VInt $ i1 `div` i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VFloat $ f1 / f2
+           _ -> Left $ Evaluating "invalid arguments for /"
+forcePrim (:&&) e1 e2 env
+    = case force e1 env of
+           Right (VBool True) -> case force e2 env of
+                                       Right v@(VBool _) -> return v
+                                       _ -> Left $ Evaluating "invalid arguments for &&"
+           Right v@(VBool False) -> return v
+           _ -> Left $ Evaluating "invalid arguments for &&"
+forcePrim (:||) e1 e2 env
+    = case force e1 env of
+           Right (VBool False) -> case force e2 env of
+                                       Right v@(VBool _) -> return v
+                                       _ -> Left $ Evaluating "invalid arguments for ||"
+           Right v@(VBool True) -> return v
+           _ -> Left $ Evaluating "invalid arguments for ||"
+forcePrim (:>) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 > i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 > f2
+           _ -> Left $ Evaluating "invalid arguments for >"
+forcePrim (:>=) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 >= i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 >= f2
+           _ -> Left $ Evaluating "invalid arguments for >="
+forcePrim (:<=) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 <= i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 <= f2
+           _ -> Left $ Evaluating "invalid arguments for <="
+forcePrim (:<) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 < i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 < f2
+           _ -> Left $ Evaluating "invalid arguments for <"
+forcePrim (:==) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 == i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 == f2
+           (Right (VBool b1), Right (VBool b2))   -> return $ VBool $ b1 == b2
+           (Right (VList l1), Right (VList l2))   -> return $ VBool $ l1 == l2
+           _ -> Left $ Evaluating "invalid arguments for =="
+forcePrim (:!=) e1 e2 env
+    = case (force e1 env, force e2 env) of
+           (Right (VInt i1), Right (VInt i2))     -> return $ VBool $ i1 /= i2
+           (Right (VFloat f1), Right (VFloat f2)) -> return $ VBool $ f1 /= f2
+           (Right (VBool b1), Right (VBool b2))   -> return $ VBool $ b1 /= b2
+           (Right (VList l1), Right (VList l2))   -> return $ VBool $ l1 /= l2
+           _ -> Left $ Evaluating "invalid arguments for =="
+forcePrim (:::) e1 e2 env
+    = case force e2 env of
+           Right (VList l) -> do e1' <- force e1 env
+                                 return $ VList $ e1':l
+           _ -> Left $ Evaluating "invalid arguments for :"
+forcePrim (Custom p) e1 e2 env
+    = force (Var p :@ e1 :@ e2) env
 
 lambda :: [Identity] -> Term -> Term
 lambda [] e = e
@@ -216,25 +296,38 @@ data Value = VInt Int
            | VFloat Float
            | VBool Bool
            | VList [Value]
-           | VClosure [Identity] Term
+           | VClosure [Identity] Term Env
+
+instance Eq Value where
+    v1 == v2 = case (v1, v2) of
+                    (VInt i1, VInt i2)           -> i1 == i2
+                    (VBool b1, VBool b2)         -> b1 == b2
+                    (VFloat f1, VFloat f2)       -> f1 == f2
+                    (VList [], VList [])         -> True
+                    (VList _, VList [])          -> False
+                    (VList [], VList _)          -> False
+                    (VList (x:xs), VList (y:ys)) -> x == y && xs == ys
+                    _ -> error "can't compare"
 
 type ValueResult = Either Err Value
 
-toValue :: Term -> ValueResult
-toValue (Const (CInt i))
+toValue :: Term -> Env -> ValueResult
+toValue (Const (CInt i)) _
     = return $ VInt i
-toValue (Const (CFloat f))
+toValue (Const (CFloat f)) _
     = return $ VFloat f
-toValue (Const (CBool f))
+toValue (Const (CBool f)) _
     = return $ VBool f
-toValue (Const (CList xs))
-    = do xs' <- mapM (\x -> case toValue x of
+toValue (Const (CList xs)) env
+    = do xs' <- mapM (\x -> case toValue x env of
                                  Right x' -> return x'
                                  Left _   -> eval x) xs
          return $ VList xs'
-toValue (Lambda xs e)
-    = return $ VClosure xs e
-toValue _
+toValue (Lambda [] e) env
+    = toValue e env
+toValue (Lambda xs e) env
+    = return $ VClosure xs e env
+toValue _ _
     = Left $ Evaluating "expression is not a value"
 
 showValue :: Value -> String
@@ -243,11 +336,11 @@ showValue (VFloat f)     = printf "%f" f
 showValue (VBool True)   = "true"
 showValue (VBool False)  = "false"
 showValue (VList xs)
-    = let l = foldl (\acc x -> acc ++ "," ++ showValue x) "" xs in
+    = let l = L.foldl (\acc x -> acc ++ "," ++ showValue x) "" xs in
       case l of
       []    -> "[]"
       _:l' -> "[" ++ l' ++ "]"
-showValue (VClosure xs e)
+showValue (VClosure xs e _)
     = case J.infer J.newJ (Lambda xs e) of
            Right (t, _) -> "fn: " ++ Typed.showPoly t
            Left _       -> "couldn't infer type of closure"
