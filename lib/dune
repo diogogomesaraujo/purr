@@ -1,0 +1,9 @@
+(menhir (modules parser))
+(ocamllex lexer)
+
+(library
+ (name purr)
+ (public_name purr)
+ (preprocess (pps ppx_deriving.show))
+ (libraries terminal_size)
+)
